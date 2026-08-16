@@ -1,0 +1,40 @@
+# 环境变量与密钥
+.env
+.env.*
+!.env.example
+
+# 数据与运行产物
+data/
+dist/
+build/
+*.spec
+__pycache__/
+*.pyc
+*.db
+*.db-wal
+*.db-shm
+
+# 压缩包 / 下载来源元数据
+*.zip
+*.exe
+*:Zone.Identifier
+*Zone.Identifier
+
+# 开发/测试
+tests/evidence/
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+
+# 日志
+*.log
+
+# 系统
+Thumbs.db
+.DS_Store

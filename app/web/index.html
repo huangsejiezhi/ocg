@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ocgmonitor</title>
+<link rel="icon" href="ocgmonitor.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- 顶栏 -->
+<header class="tb">
+  <div class="tb-left">
+    <span class="tb-title">ocgmonitor</span>
+  </div>
+  <div class="tb-right">
+    <button class="tb-sync" id="tb-sync" title="同步" aria-label="同步">
+      <span class="spinner sm" id="tb-sync-spinner" hidden></span>
+      <span id="tb-sync-text">已同步</span>
+    </button>
+    <button class="tb-btn tb-settings" id="tb-settings" title="设置" aria-label="设置">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="3"/><path d="M12 2a2 2 0 0 1 2 2v1.1a7.9 7.9 0 0 1 2.4 1l.9-.5a2 2 0 0 1 2.7.7l1.2 2.1a2 2 0 0 1-.7 2.7l-.9.5a7.9 7.9 0 0 1 0 2.1l.9.5a2 2 0 0 1 .7 2.7l-1.2 2.1a2 2 0 0 1-2.7.7l-.9-.5a7.9 7.9 0 0 1-2.4 1V20a2 2 0 0 1-4 0v-1.1a7.9 7.9 0 0 1-2.4-1l-.9.5a2 2 0 0 1-2.7-.7l-1.2-2.1a2 2 0 0 1 .7-2.7l.9-.5a7.9 7.9 0 0 1 0-2.1l-.9-.5a2 2 0 0 1-.7-2.7l1.2-2.1a2 2 0 0 1 2.7-.7l.9.5A7.9 7.9 0 0 1 10 5.1V4a2 2 0 0 1 2-2z"/></svg>
+    </button>
+    <span class="tb-sep"></span>
+    <button class="tb-btn" id="tb-min" title="最小化" aria-label="最小化"><svg viewBox="0 0 12 12"><path d="M2 6h8"/></svg></button>
+    <button class="tb-btn" id="tb-max" title="最大化" aria-label="最大化"><svg viewBox="0 0 12 12"><path d="M2.5 2.5h7v7h-7z" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></button>
+    <button class="tb-btn tb-close" id="tb-close" title="关闭" aria-label="关闭"><svg viewBox="0 0 12 12"><path d="M3 3l6 6M9 3l-6 6"/></svg></button>
+  </div>
+</header>
+
+<div class="app">
+  <!-- 左侧导航：仅总览与记录 -->
+  <nav class="side">
+    <button class="side-item active" data-page="home" title="Home">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="7" rx="1"/><rect x="4" y="13" width="16" height="7" rx="1"/></svg>
+      <span class="side-label" data-i18n="navHome">总览</span>
+    </button>
+    <button class="side-item" data-page="records" title="Records">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+      <span class="side-label" data-i18n="navRecords">记录</span>
+    </button>
+  </nav>
+
+  <main class="main">
+    <div class="top-loading" id="top-loading" hidden></div>
+
+    <!-- ============ 总览（合并统计） ============ -->
+    <section class="page" id="page-home">
+      <div class="ph">
+        <h2 class="ph-title" data-i18n="homeTitle">总览</h2>
+        <div class="ph-right"><div class="range-tabs" id="home-pills"><button class="range-btn active" data-r="today" data-i18n="today">今天</button><button class="range-btn" data-r="7d" data-i18n="d7">近7天</button><button class="range-btn" data-r="30d" data-i18n="d30">近30天</button><button class="range-btn" data-r="all" data-i18n="all">全部</button></div></div>
+      </div>
+
+      <div class="quota-panel" id="usage-blocks"></div>
+      <div class="kpi-strip" id="overview-grid"></div>
+
+      <div class="panel model-rank">
+        <div class="panel-h"><h3 data-i18n="modelUsage">模型用量</h3><div class="seg" id="model-rank-dim"><button class="active" data-dim="input" data-i18n="input">输入</button><button data-dim="output" data-i18n="output">输出</button><button data-dim="cost" data-i18n="cost">成本</button></div></div>
+        <div id="model-rank-list" class="hm-list"></div>
+        <div class="model-rank-foot"><button class="link-btn" id="model-rank-toggle" hidden>展开全部</button></div>
+      </div>
+
+      <div class="panel token-panel">
+        <div class="panel-h"><h3 data-i18n="tokenBreakdown">Token 构成</h3></div>
+        <div class="d6-grid" id="token-breakdown"></div>
+      </div>
+
+      <div class="panel trend-panel">
+        <div class="panel-h"><h3 data-i18n="usage24hTitle">24 小时用量</h3></div>
+        <div class="chart-box" style="height:300px"><canvas id="trend-chart"></canvas></div>
+        <div class="trend-empty" id="trend-empty" hidden data-i18n="usage24hEmpty">今天暂无用量数据</div>
+      </div>
+    </section>
+
+    <!-- ============ 记录（请求明细 / 会话汇总 标签切换） ============ -->
+    <section class="page" id="page-records" hidden>
+      <div class="ph">
+        <div>
+          <h2 class="ph-title" data-i18n="recordsPage">使用记录</h2>
+        </div>
+      </div>
+
+      <div class="panel records-panel">
+        <div class="record-tabs" id="record-tabs" role="tablist">
+          <button class="record-tab active" id="tab-records" data-view="records" role="tab" aria-selected="true" data-i18n="requestDetails">请求明细</button>
+          <button class="record-tab" id="tab-sessions" data-view="sessions" role="tab" aria-selected="false" data-i18n="sessionSummary">按会话汇总</button>
+        </div>
+
+        <div id="records-view">
+          <div class="records-toolbar">
+            <input type="search" id="rec-search" class="search-box" placeholder="搜索模型 / 会话 ID" aria-label="搜索模型或会话ID">
+            <select id="rec-range-filter" class="select" aria-label="时间范围"><option value="" data-i18n="rangeAll">全部时间</option><option value="1" data-i18n="today">今天</option><option value="7" data-i18n="d7">近7天</option><option value="30" data-i18n="d30">近30天</option></select>
+            <select id="rec-model-filter" class="select" aria-label="模型筛选"><option value=""><span data-i18n="allModels">全部模型</span></option></select>
+            <span class="hint" id="rec-count"></span>
+          </div>
+          <div class="tbl-wrap">
+            <table class="tbl">
+              <thead><tr><th class="sortable" data-sort="created_at" data-i18n="colTime">时间</th><th data-i18n="colModel">模型</th><th class="num" data-i18n="colInput">输入 (Tok)</th><th class="num" data-i18n="colOutput">输出 (Tok)</th><th class="num" data-i18n="colReasoning">推理 (Tok)</th><th class="num" data-i18n="colCacheRead">缓存读 (Tok)</th><th class="num sortable" data-sort="cost_usd" data-i18n="colCost">费用</th></tr></thead>
+              <tbody id="records-body"></tbody>
+            </table>
+          </div>
+          <div class="pager" id="records-pager">
+            <button class="btn" id="rec-prev" data-i18n="prev">上一页</button>
+            <span class="pager-info" id="rec-pager"></span>
+            <select id="rec-page-size" class="select" aria-label="每页条数"><option value="10">10</option><option value="20" selected>20</option><option value="50">50</option></select>
+            <button class="btn" id="rec-next" data-i18n="next">下一页</button>
+          </div>
+        </div>
+
+        <div id="sessions-view" hidden>
+          <div class="records-toolbar"><span class="hint" id="ses-count"></span></div>
+          <div class="tbl-wrap">
+            <table class="tbl">
+              <thead><tr><th data-i18n="colSession">会话</th><th data-i18n="colLastUsed">最后使用</th><th class="num" data-i18n="colInput">输入 (Tok)</th><th class="num" data-i18n="colOutput">输出 (Tok)</th><th class="num" data-i18n="colReasoning">推理 (Tok)</th><th class="num" data-i18n="colRequests">请求/Token</th><th class="num" data-i18n="colCost">成本</th></tr></thead>
+              <tbody id="sessions-body"></tbody>
+            </table>
+          </div>
+          <div class="pager" id="sessions-pager">
+            <button class="btn" id="ses-prev" data-i18n="prev">上一页</button>
+            <span class="pager-info" id="ses-pager"></span>
+            <button class="btn" id="ses-next" data-i18n="next">下一页</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ 设置 ============ -->
+    <section class="page" id="page-settings" hidden>
+      <div class="ph">
+        <div>
+          <h2 class="ph-title" data-i18n="settingsTitle">设置</h2>
+        </div>
+      </div>
+
+      <div class="settings-wrap">
+        <div class="settings-group">
+          <h3 data-i18n="setAccountPrivacy">账户与隐私</h3>
+          <div class="set-row">
+            <div>
+              <div class="sl account-state" id="set-login-state"><span class="status-dot" id="set-login-dot" aria-hidden="true"></span><span id="set-login-text" data-i18n="notLoggedIn">未登录</span></div>
+            </div>
+            <div class="set-actions">
+              <button class="btn" id="btn-relogin" data-i18n="relogin">重新登录</button>
+              <button class="btn btn-danger" id="btn-logout" data-i18n="logout">退出登录</button>
+            </div>
+          </div>
+          <div class="set-row">
+            <div><div class="sl" id="privacy-mode-label" data-i18n="privacyMode">隐私模式</div></div>
+            <label class="sw"><input type="checkbox" id="set-privacy-mode" aria-labelledby="privacy-mode-label"><span class="slider"></span></label>
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <h3 data-i18n="setAutoSync">同步</h3>
+          <div class="set-row">
+            <div><div class="sl" id="auto-sync-label" data-i18n="autoSync">自动同步</div></div>
+            <div class="set-controls">
+              <label class="sw"><input type="checkbox" id="set-auto-sync" checked aria-labelledby="auto-sync-label"><span class="slider"></span></label>
+              <span class="sr-only" id="interval-select-label" data-i18n="syncInterval">同步间隔</span>
+              <select id="set-interval-select" class="select" aria-labelledby="interval-select-label">
+                <option value="60" data-i18n="min1">1 分钟</option>
+                <option value="300" selected data-i18n="min5">5 分钟</option>
+                <option value="900" data-i18n="min15">15 分钟</option>
+                <option value="1800" data-i18n="min30">30 分钟</option>
+              </select>
+            </div>
+          </div>
+          <div class="set-row">
+            <div><div class="sl" id="sync-range-label" data-i18n="syncRange">同步范围</div></div>
+            <select id="set-window-select" class="select" aria-labelledby="sync-range-label">
+              <option value="30" data-i18n="d30short">30天</option>
+              <option value="60" selected data-i18n="d60">60天</option>
+              <option value="90" data-i18n="d90">90天</option>
+              <option value="180" data-i18n="d180">180天</option>
+              <option value="all" data-i18n="all">所有</option>
+            </select>
+          </div>
+          <div class="set-row">
+            <div><div class="sl" data-i18n="lastSync">同步</div><div class="sd" id="set-sync-status">—</div></div>
+            <div class="set-actions">
+              <button class="btn" id="btn-sync-now" data-i18n="syncLatest">同步最新</button>
+              <button class="btn" id="btn-full-sync" data-i18n="fullSync">全量同步</button>
+            </div>
+          </div>
+          <div class="set-row" id="sync-progress-row" hidden>
+            <div><div class="sl" data-i18n="fullSyncProgress">全量同步进度</div><div class="sd" id="set-sync-progress-desc"></div></div>
+            <div class="set-controls"><div class="setting-value" id="set-sync-progress-val"></div></div>
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <h3 data-i18n="setAppearance">显示</h3>
+          <div class="set-row"><div><div class="sl" id="theme-label" data-i18n="theme">主题</div></div><div class="pill-row" id="set-theme-pills" role="group" aria-labelledby="theme-label"><button class="pill" data-v="light" data-i18n="light">浅色</button><button class="pill" data-v="dark" data-i18n="dark">深色</button></div></div>
+          <div class="set-row"><div><div class="sl" id="currency-label" data-i18n="currency">默认货币</div></div><div class="pill-row" id="set-currency-pills" role="group" aria-labelledby="currency-label"><button class="pill active" data-v="CNY">¥ CNY</button><button class="pill" data-v="USD">$ USD</button></div></div>
+          <div class="set-row"><div><div class="sl" id="lang-label" data-i18n="language">语言 / Language</div></div><div class="pill-row" id="set-lang-pills" role="group" aria-labelledby="lang-label"><button class="pill active" data-v="zh">中文</button><button class="pill" data-v="en">English</button></div></div>
+        </div>
+
+        <details class="settings-advanced" id="advanced-details">
+          <summary data-i18n="localData">本地数据</summary>
+          <div class="set-row"><div><div class="sl" data-i18n="dataDir">数据目录</div><div class="sd" id="set-datadir">—</div></div><div></div></div>
+          <div class="set-row"><div><div class="sl" data-i18n="syncInfo">同步记录</div><div class="sd" id="set-sync-info">—</div></div><div></div></div>
+        </details>
+      </div>
+    </section>
+
+    <!-- 登录引导 -->
+    <div class="login-overlay" id="login-overlay" hidden>
+      <div class="login-card">
+        <h2>ocgmonitor</h2>
+        <p class="login-sub" data-i18n="loginDesc">本地查看 OpenCode Go 配额、Token、成本和使用记录。</p>
+        <button class="btn btn-primary btn-lg" id="btn-login" data-i18n="loginBtn">立即登录</button>
+        <p class="login-note" data-i18n="loginNote">点击后将打开 OpenCode Go 官方授权页完成登录。</p>
+      </div>
+    </div>
+
+    <!-- 确认弹框 -->
+    <div class="modal-overlay" id="modal-overlay" hidden>
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+        <div class="modal-icon" id="modal-icon" aria-hidden="true"></div>
+        <h3 id="modal-title"></h3>
+        <p id="modal-message"></p>
+        <div class="modal-actions">
+          <button class="btn" id="modal-cancel" data-i18n="cancel"></button>
+          <button class="btn btn-primary" id="modal-ok"></button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Toast -->
+    <div class="toast-wrap" id="toast-wrap" aria-live="polite" role="status"></div>
+
+  </main>
+</div>
+
+<script src="chart.umd.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
