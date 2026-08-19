@@ -13,6 +13,10 @@ import uuid
 from collections.abc import Callable
 from http.cookies import SimpleCookie as SimpleCookieCls
 
+from .logging_utils import get_logger
+
+logger = get_logger(__name__)
+
 import webview
 
 LOGIN_BASE = "https://auth.opencode.ai/authorize"
@@ -26,12 +30,12 @@ _LOG_FILE = os.path.join(tempfile.gettempdir(), "ocgmonitor_login.log")
 
 def _log(msg: str) -> None:
     """同时输出到 stdout 与日志文件 (便于诊断)."""
-    print(msg, flush=True)
+    logger.info("%s", msg)
     try:
         with open(_LOG_FILE, "a", encoding="utf-8") as fh:
             fh.write(msg + "\n")
     except OSError:
-        pass
+        logger.warning("login log write failed", exc_info=True)
 
 
 def build_login_url() -> str:
@@ -75,7 +79,8 @@ class LoginWatcher:
     def _window_alive(self) -> bool:
         try:
             return self.win in webview.windows
-        except Exception:  # noqa: BLE001
+        except Exception:
+            logger.warning("checking login window failed", exc_info=True)
             return False
 
     def _run(self) -> None:
@@ -83,7 +88,8 @@ class LoginWatcher:
         while not self._stop.is_set():
             try:
                 url = self.win.get_current_url() or ""
-            except Exception:  # noqa: BLE001 窗口未加载完成或已销毁
+            except Exception:
+                logger.warning("reading login window URL failed", exc_info=True)
                 if not self._window_alive():
                     _log("[login] window closed, watcher exits")
                     break
@@ -94,7 +100,8 @@ class LoginWatcher:
                 _log("[login] authorization callback reached")
                 try:
                     cookies = self.win.get_cookies() or []
-                except Exception:  # noqa: BLE001
+                except Exception:
+                    logger.warning("reading login cookies failed", exc_info=True)
                     cookies = []
 
                 for cookie in cookies:
@@ -110,7 +117,8 @@ class LoginWatcher:
                             continue
                         try:
                             value = cookie[name].value if isinstance(cookie, SimpleCookieCls) else cookie.get("value", "")
-                        except Exception:  # noqa: BLE001
+                        except Exception:
+                            logger.warning("parsing auth cookie failed", exc_info=True)
                             value = ""
                         if not value:
                             continue

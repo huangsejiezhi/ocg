@@ -61,8 +61,14 @@ Output: `dist\ocgmonitor.exe` (--noconsole, neutral icon and tray support includ
 - The database file is `ocgmonitor.db`, stored in the data directory (`<project>/data` when running from source, `data/` next to the exe in packaged builds).
 - `OCGMONITOR_DATA` overrides the data directory location.
 - Browser local settings use `ocgmonitor-*` keys.
-- Log files are named `ocgmonitor_*.log`.
+- The main log is `ocgmonitor.log` (with separate login/main diagnostic logs).
 - See [.env.example](.env.example) for the configuration template.
+
+## 🌐 Network and Credential Security
+
+- Requests follow `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` by default. The settings API also accepts explicit `proxy_enabled` and `proxy_url` values (for example `http://127.0.0.1:7890`); set `proxy_enabled` to `false` to force a direct connection.
+- Windows builds protect login credentials with the current user's DPAPI. Plaintext tokens in older databases are migrated on first successful read without forcing a logout.
+- Logs are written to the system temporary directory and redact tokens, cookies, Authorization headers and local-service session parameters.
 
 ## 📊 Data Notes
 
@@ -70,6 +76,8 @@ Output: `dist\ocgmonitor.exe` (--noconsole, neutral icon and tray support includ
 - **Total tokens** = input (incl. cache hits) + output + reasoning
 - **Cache hit rate** = hits / (hits + misses)
 - **Cost**: raw USD; CNY converted via open.er-api.com live FX rate (24h cache)
+
+> Usage sync relies on OpenCode's internal `server-fn` response format. Status, schema or pagination anomalies stop the current operation safely and preserve historical data; a future OpenCode website change may still require parser maintenance.
 
 ## 🔒 Privacy
 
@@ -82,8 +90,8 @@ Python · pywebview (WebView2) · SQLite · Chart.js · pystray
 
 ## 📬 Project Link
 
-- GitHub (placeholder, TBD): [your-org/ocgmonitor](https://github.com/your-org/ocgmonitor)
-- Auto-update: disabled until the official neutral repository is configured.
+- GitHub: [huangsejiezhi/ocg](https://github.com/huangsejiezhi/ocg)
+- Auto-update: remains safely disabled until formal releases are published.
 
 ## 📄 License
 

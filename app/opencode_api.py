@@ -6,16 +6,24 @@
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
+import ssl
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
+
+from . import http_client
+from .logging_utils import get_logger, redact_text
+
+logger = get_logger(__name__)
 
 # ---------------------------------------------------------------------------
 # 常量
@@ -26,8 +34,27 @@ DASHBOARD_BASE = "https://opencode.ai/workspace"
 # 可通过环境变量覆盖, 留空则使用内置默认值。
 _DEFAULT_WORKSPACE_SERVER_ID = "def39973159c7f0483d8793a822b8dbb10d067e12c65455fcb4608459ba0234f"  # pragma: allowlist secret
 _DEFAULT_USAGE_SERVER_ID = "bfd684bfc2e4eed05cd0b518f5e4eafd3f3376e3938abb9e536e7c03df831e5c"  # pragma: allowlist secret
-WORKSPACE_SERVER_ID = os.environ.get("OCGMONITOR_WORKSPACE_SERVER_ID") or _DEFAULT_WORKSPACE_SERVER_ID
-DEFAULT_USAGE_SERVER_ID = os.environ.get("OCGMONITOR_USAGE_SERVER_ID") or _DEFAULT_USAGE_SERVER_ID
+
+
+@dataclass(frozen=True)
+class OpenCodeEndpointConfig:
+    """The two internal server-fn IDs in one replaceable configuration."""
+
+    workspace_server_id: str
+    usage_server_id: str
+
+    @classmethod
+    def from_environment(cls) -> OpenCodeEndpointConfig:
+        return cls(
+            workspace_server_id=os.environ.get("OCGMONITOR_WORKSPACE_SERVER_ID") or _DEFAULT_WORKSPACE_SERVER_ID,
+            usage_server_id=os.environ.get("OCGMONITOR_USAGE_SERVER_ID") or _DEFAULT_USAGE_SERVER_ID,
+        )
+
+
+ENDPOINTS = OpenCodeEndpointConfig.from_environment()
+# Backward-compatible aliases for callers/tests that override the values.
+WORKSPACE_SERVER_ID = ENDPOINTS.workspace_server_id
+DEFAULT_USAGE_SERVER_ID = ENDPOINTS.usage_server_id
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Gecko/20100101 Firefox/148.0"
 )
@@ -35,6 +62,7 @@ REQUEST_TIMEOUT = 30.0
 MAX_BODY_BYTES = 4 << 20  # 4 MiB
 FETCH_RETRIES = 3  # 网络抖动重试次数
 RETRY_BACKOFF = [0.5, 1.5, 3.0]
+MAX_RETRY_DELAY = 30.0  # Retry-After 也不能让单次请求无限期阻塞
 
 LABEL_ROLLING = "5h Rolling"
 LABEL_WEEKLY = "Weekly"
@@ -177,6 +205,17 @@ class UsageRecord:
 class OpenCodeAPIError(Exception):
     """opencode.ai API 调用失败."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None = None,
+        internal_api_changed: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.internal_api_changed = internal_api_changed
+
 
 class AuthError(OpenCodeAPIError):
     """认证失败 (token 无效/过期)."""
@@ -185,6 +224,32 @@ class AuthError(OpenCodeAPIError):
 # ---------------------------------------------------------------------------
 # HTTP 工具
 # ---------------------------------------------------------------------------
+
+
+def _retry_delay(attempt: int, headers: Any = None) -> float:
+    """Return a bounded delay, preferring a valid Retry-After header."""
+    retry_after = None
+    if headers is not None:
+        try:
+            retry_after = headers.get("Retry-After")
+        except AttributeError:
+            retry_after = None
+    if retry_after:
+        value = str(retry_after).strip()
+        delay: float | None
+        try:
+            delay = float(value)
+        except ValueError:
+            try:
+                retry_at = parsedate_to_datetime(value)
+                if retry_at.tzinfo is None:
+                    retry_at = retry_at.replace(tzinfo=timezone.utc)
+                delay = (retry_at - datetime.now(timezone.utc)).total_seconds()
+            except (TypeError, ValueError, OverflowError):
+                delay = None
+        if delay is not None and delay >= 0:
+            return min(delay, MAX_RETRY_DELAY)
+    return min(RETRY_BACKOFF[min(attempt, len(RETRY_BACKOFF) - 1)], MAX_RETRY_DELAY)
 
 
 def build_cookie_header(token: str) -> str:
@@ -206,34 +271,80 @@ def _fetch(
     headers: dict[str, str],
     timeout: float = REQUEST_TIMEOUT,
     retries: int = FETCH_RETRIES,
+    *,
+    internal_api: bool = False,
 ) -> str:
     last_exc: Exception | None = None
+    retries = max(1, min(int(retries), 3))
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                status = resp.status
+            with http_client.open_request(req, timeout=timeout) as resp:
+                status_value = getattr(resp, "status", None)
+                status = int(status_value if status_value is not None else resp.getcode())
                 if status == 401 or status == 403:
                     raise AuthError(f"认证失败 (HTTP {status})，请重新登录")
                 if status == 404:
-                    raise OpenCodeAPIError("工作区不存在 (HTTP 404)")
+                    if internal_api:
+                        raise OpenCodeAPIError(
+                            "OpenCode internal API may have changed (HTTP 404)",
+                            status=status,
+                            internal_api_changed=True,
+                        )
+                    raise OpenCodeAPIError("工作区不存在 (HTTP 404)", status=status)
                 if status < 200 or status >= 300:
-                    raise OpenCodeAPIError(f"请求返回 HTTP {status}")
+                    if status in (429, 502, 503, 504) and attempt < retries - 1:
+                        time.sleep(_retry_delay(attempt, getattr(resp, "headers", None)))
+                        continue
+                    message = (
+                        f"OpenCode internal API may have changed (HTTP {status})"
+                        if internal_api and status == 400
+                        else f"OpenCode API 返回错误 (HTTP {status})"
+                    )
+                    raise OpenCodeAPIError(
+                        message,
+                        status=status,
+                        internal_api_changed=internal_api and status in (400, 404),
+                    )
                 return resp.read(MAX_BODY_BYTES).decode("utf-8", errors="replace")
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (AuthError, OpenCodeAPIError):
+            raise
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ConnectionResetError, ssl.SSLError, http.client.IncompleteRead, OSError) as exc:
             last_exc = exc
             if isinstance(exc, urllib.error.HTTPError):
                 status = exc.code
                 if status == 401 or status == 403:
                     raise AuthError(f"认证失败 (HTTP {status})，请重新登录") from exc
                 if status == 404:
-                    raise OpenCodeAPIError("工作区不存在 (HTTP 404)") from exc
-                raise OpenCodeAPIError(f"请求返回 HTTP {status}") from exc
+                    if internal_api:
+                        raise OpenCodeAPIError(
+                            "OpenCode internal API may have changed (HTTP 404)",
+                            status=status,
+                            internal_api_changed=True,
+                        ) from exc
+                    raise OpenCodeAPIError("工作区不存在 (HTTP 404)", status=status) from exc
+                if status in (429, 502, 503, 504) and attempt < retries - 1:
+                    time.sleep(_retry_delay(attempt, exc.headers))
+                    continue
+                message = (
+                    f"OpenCode internal API may have changed (HTTP {status})"
+                    if internal_api and status == 400
+                    else f"OpenCode API 返回错误 (HTTP {status})"
+                )
+                raise OpenCodeAPIError(
+                    message,
+                    status=status,
+                    internal_api_changed=internal_api and status in (400, 404),
+                ) from exc
             if attempt < retries - 1:
                 time.sleep(RETRY_BACKOFF[min(attempt, len(RETRY_BACKOFF) - 1)])
-    if isinstance(last_exc, urllib.error.URLError):
-        raise OpenCodeAPIError(f"网络错误: {last_exc.reason}") from last_exc
-    raise OpenCodeAPIError(f"网络错误: {last_exc}") from last_exc
+        except ValueError as exc:
+            # Invalid explicit proxy configuration should be actionable and
+            # should never be mistaken for an OpenCode schema failure.
+            raise OpenCodeAPIError(f"代理配置错误: {redact_text(exc)}") from exc
+    message = http_client.classify_error(last_exc or RuntimeError("unknown network error"))
+    logger.warning("HTTP request failed after %s attempts: %s", retries, redact_text(message))
+    raise OpenCodeAPIError(message) from last_exc
 
 
 def _server_call(
@@ -258,7 +369,7 @@ def _server_call(
         "Referer": f"https://opencode.ai{referer_path}",
         "Accept": "text/javascript, application/json;q=0.9, */*;q=0.8",
     }
-    return _fetch(url, headers)
+    return _fetch(url, headers, internal_api=True)
 
 
 # ---------------------------------------------------------------------------
@@ -281,20 +392,21 @@ def fetch_workspace_refs(token: str) -> list[tuple[str, str]]:
     cookie = build_cookie_header(token)
     if not cookie:
         raise OpenCodeAPIError("token 为空")
+    server_id = WORKSPACE_SERVER_ID
     url = (
         "https://opencode.ai/_server?id="
-        + urllib.parse.quote(WORKSPACE_SERVER_ID)
+        + urllib.parse.quote(server_id)
     )
     headers = {
         "Cookie": cookie,
-        "X-Server-Id": WORKSPACE_SERVER_ID,
+        "X-Server-Id": server_id,
         "X-Server-Instance": f"server-fn:{int(time.time() * 1e6)}",
         "User-Agent": USER_AGENT,
         "Origin": "https://opencode.ai",
         "Referer": "https://opencode.ai",
         "Accept": "text/javascript, application/json;q=0.9, */*;q=0.8",
     }
-    text = _fetch(url, headers)
+    text = _fetch(url, headers, internal_api=True)
     refs: list[tuple[str, str]] = []
     seen: set[str] = set()
     for m in _WORKSPACE_ENTRY_RE.finditer(text):
@@ -304,7 +416,10 @@ def fetch_workspace_refs(token: str) -> list[tuple[str, str]]:
         seen.add(workspace_id)
         refs.append((workspace_id, name))
     if not refs:
-        raise OpenCodeAPIError("无法从账号数据解析工作区 ID")
+        raise OpenCodeAPIError(
+            "OpenCode internal API may have changed: 无法从账号数据解析工作区 ID",
+            internal_api_changed=True,
+        )
     return refs
 
 
@@ -399,15 +514,22 @@ def fetch_quota(token: str, workspace_hint: str = "Default") -> QuotaResult:
         html = _fetch(url, headers, timeout=20.0, retries=2)
         windows = parse_quota_html(html, now)
         if not windows:
-            raise OpenCodeAPIError("无法从 Dashboard HTML 解析额度数据")
+            raise OpenCodeAPIError("OpenCode Dashboard schema may have changed: 无法解析额度数据")
         return QuotaResult(
             name="Default", workspace_id=workspace_id, success=True,
             updated_at=updated_at, windows=windows,
         )
-    except Exception as exc:  # noqa: BLE001
+    except (AuthError, OpenCodeAPIError) as exc:
+        logger.warning("quota request failed: %s", redact_text(exc))
         return QuotaResult(
             name="Default", workspace_id=hint, success=False,
-            updated_at=updated_at, error=str(exc),
+            updated_at=updated_at, error=redact_text(exc),
+        )
+    except Exception as exc:
+        logger.exception("unexpected quota request failure")
+        return QuotaResult(
+            name="Default", workspace_id=hint, success=False,
+            updated_at=updated_at, error=redact_text(exc),
         )
 
 
@@ -441,6 +563,41 @@ def parse_usage_response(text: str) -> list[UsageRecord]:
     - GET 方式: id:"usg_..." (无空格)
     - POST 方式: id: "usg_..." (新格式, 有空格)
     """
+    if not isinstance(text, str):
+        raise OpenCodeAPIError(
+            "OpenCode internal API may have changed: usage response is not text",
+            internal_api_changed=True,
+        )
+    stripped = text.strip()
+    if not stripped:
+        return []
+    # A JSON error/schema response is not the JavaScript serialization this
+    # parser expects.  Fail clearly instead of treating it as an empty page.
+    if stripped.lower() == "null":
+        raise OpenCodeAPIError(
+            "OpenCode internal API may have changed: unexpected JSON schema",
+            internal_api_changed=True,
+        )
+    if stripped[:1] in ("{", "["):
+        try:
+            payload = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise OpenCodeAPIError(
+                "OpenCode internal API may have changed: invalid JSON response",
+                internal_api_changed=True,
+            ) from exc
+        if isinstance(payload, dict) and payload.get("error"):
+            raise OpenCodeAPIError(
+                f"OpenCode internal API error: {payload.get('error')}",
+                internal_api_changed=True,
+            )
+        if payload == []:
+            return []
+        raise OpenCodeAPIError(
+            "OpenCode internal API may have changed: unexpected JSON schema",
+            internal_api_changed=True,
+        )
+
     plans: dict[str, str] = {}
     for m in _PLAN_RE.finditer(text):
         plans[m.group(1)] = m.group(2)
@@ -472,6 +629,16 @@ def parse_usage_response(text: str) -> list[UsageRecord]:
                 session_id=_parse_str_field(body, "sessionID"),
                 plan=plans.get(usg_id),
             )
+        )
+    if anchors and not records:
+        raise OpenCodeAPIError(
+            "OpenCode internal API may have changed: usage record schema is invalid",
+            internal_api_changed=True,
+        )
+    if not anchors and stripped.lower() not in ("empty", "data:", "data:[]"):
+        raise OpenCodeAPIError(
+            "OpenCode internal API may have changed: usage response has no records",
+            internal_api_changed=True,
         )
     return records
 

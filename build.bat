@@ -8,10 +8,10 @@ echo ============================================
 echo.
 
 echo [1/3] Installing dependencies...
-pip install -q pywebview pyinstaller || goto :err
+python -m pip install -q -r requirements.txt pyinstaller || goto :err
 
 echo [2/3] Building single-file exe (no console, app icon)...
-pyinstaller --noconfirm --clean --onefile --noconsole --name ocgmonitor ^
+python -m PyInstaller --noconfirm --clean --onefile --noconsole --name ocgmonitor ^
   --add-data "app\web;app\web" ^
   --add-data "assets;assets" ^
   --icon assets\ocgmonitor.ico ^

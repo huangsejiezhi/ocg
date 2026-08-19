@@ -1,20 +1,21 @@
 """检查 GitHub Releases 是否有新版本 (轻量更新提示, 不自动下载替换).
 
-当前公开版本尚未确定新的仓库地址，因此自动更新处于安全禁用状态。
-待仓库地址确定后，请将 REPO 改为实际的中性仓库，并将 ENABLED 设为 True。
+仓库地址已确定，但正式版本发布前自动更新仍处于安全禁用状态。
+发布正式版本后，再将 ENABLED 设为 True。
 """
 from __future__ import annotations
 
-import json
 import re
-import urllib.request
 from typing import Any
 
-from . import __version__
+from . import __version__, http_client
+from .logging_utils import get_logger, redact_text
 
-# 中性占位符：新仓库地址确定前不要启用自动更新。
+logger = get_logger(__name__)
+
+# 正式版本发布前不要启用自动更新。
 ENABLED = False
-REPO = "your-org/ocgmonitor"
+REPO = "huangsejiezhi/ocg"
 RELEASES_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
 RELEASE_PAGE_URL = f"https://github.com/{REPO}/releases/latest"
 _TIMEOUT = 8  # 秒; GitHub 直连可能超时, 快速失败避免卡住 UI
@@ -38,15 +39,20 @@ def check_update() -> dict[str, Any]:
             "current": __version__,
             "latest": "",
             "release_url": RELEASE_PAGE_URL,
-            "notes": "Auto-update is disabled until a neutral repository is configured.",
+            "notes": "Auto-update remains disabled until formal releases are published.",
         }
 
-    req = urllib.request.Request(
-        RELEASES_URL,
-        headers={"User-Agent": f"ocgmonitor/{__version__}", "Accept": "application/vnd.github+json"},
-    )
-    with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    try:
+        data = http_client.request_json(
+            RELEASES_URL,
+            headers={"User-Agent": f"ocgmonitor/{__version__}", "Accept": "application/vnd.github+json"},
+            timeout=_TIMEOUT,
+        )
+    except Exception as exc:
+        logger.warning("update request failed: %s", redact_text(exc))
+        raise
+    if not isinstance(data, dict):
+        raise TypeError("GitHub update response is not an object")
 
     tag = data.get("tag_name") or ""
     latest = _parse_version(tag)

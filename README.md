@@ -61,8 +61,14 @@ build.bat
 - 数据库文件名为 `ocgmonitor.db`，位于数据目录（源码运行默认 `<项目>/data`，打包版默认 exe 同目录 `data/`）。
 - 环境变量 `OCGMONITOR_DATA` 可覆盖数据目录位置。
 - 浏览器本地设置使用 `ocgmonitor-*` 键。
-- 日志文件名为 `ocgmonitor_*.log`。
+- 日志文件名为 `ocgmonitor.log`（另有登录/主流程诊断日志）。
 - 配置模板见 [.env.example](.env.example)。
+
+## 🌐 网络与凭据安全
+
+- 请求默认遵循 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`；在设置接口中可显式配置 `proxy_enabled` 与 `proxy_url`（例如 `http://127.0.0.1:7890`），也可将 `proxy_enabled` 设为 `false` 强制直连。
+- Windows 版本使用当前用户绑定的 DPAPI 保护登录凭据；旧数据库中的明文 token 会在首次成功读取时自动迁移，不会强制退出登录。
+- 日志写入系统临时目录并自动脱敏 token、Cookie、Authorization 和本地服务会话参数。
 
 ## 📊 数据说明
 
@@ -70,6 +76,8 @@ build.bat
 - **总 TOKEN** = 输入（含缓存命中）+ 输出 + 推理
 - **缓存命中率** = 命中 /（命中 + 未命中）
 - **费用**：USD 原始值，人民币按 open.er-api.com 实时汇率换算（24h 缓存）
+
+> 用量接口依赖 OpenCode 网站的内部 `server-fn` 响应格式。程序会在状态码、响应 Schema 或分页游标异常时停止当前操作并保留历史数据；OpenCode 网站升级后仍可能需要更新解析器。
 
 ## 🔒 隐私
 
@@ -82,8 +90,8 @@ Python · pywebview (WebView2) · SQLite · Chart.js · pystray
 
 ## 📬 项目地址
 
-- GitHub（占位符，待定）：[your-org/ocgmonitor](https://github.com/your-org/ocgmonitor)
-- 自动更新：当前未配置正式仓库地址，已安全禁用；确定地址后再启用。
+- GitHub：[huangsejiezhi/ocg](https://github.com/huangsejiezhi/ocg)
+- 自动更新：当前仍安全禁用；发布正式版本后再启用。
 
 ## 📄 License
 

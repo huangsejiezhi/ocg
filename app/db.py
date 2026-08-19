@@ -6,16 +6,36 @@ import json
 import os
 import sqlite3
 import sys
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any
 
-_DB: sqlite3.Connection | None = None
+from .credentials import CredentialError, protect_token, unprotect_token
+from .logging_utils import get_logger, redact_text
+
+logger = get_logger(__name__)
+
+# SQLite connections are deliberately thread-local.  The HTTP server, sync
+# workers and WebView callbacks can all access the database concurrently, but
+# no cursor/connection object is shared between those threads.
+_DB_LOCAL = threading.local()
+_DB_CONNECTIONS: dict[int, sqlite3.Connection] = {}
+_DB_CONNECTIONS_LOCK = threading.RLock()
+_SCHEMA_LOCK = threading.RLock()
+_WRITE_LOCK = threading.RLock()
+_DB_GENERATION = 0
 _data_dir_override: str | None = None
 
 
-def set_data_dir(path: str) -> None:
+def set_data_dir(path: str | None) -> None:
     global _data_dir_override
-    _data_dir_override = path
+    normalized = os.path.abspath(path) if path else None
+    if normalized == _data_dir_override:
+        return
+    _data_dir_override = normalized
+    close_db()
 
 
 def _default_data_dir() -> str:
@@ -35,7 +55,7 @@ def _default_data_dir() -> str:
             os.remove(probe)
             return candidate
         except OSError:
-            pass
+            logger.warning("cannot use executable data directory; falling back to LOCALAPPDATA")
         local = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
         return os.path.join(local, "ocgmonitor", "data")
     return os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data"))
@@ -54,25 +74,91 @@ def _now_iso() -> str:
 
 
 def get_db() -> sqlite3.Connection:
-    global _DB
-    if _DB is not None:
-        return _DB
+    with _DB_CONNECTIONS_LOCK:
+        generation = _DB_GENERATION
+    entry = getattr(_DB_LOCAL, "entry", None)
+    if entry is not None and entry[0] == generation:
+        conn = entry[1]
+        try:
+            conn.execute("SELECT 1")
+            return conn
+        except sqlite3.ProgrammingError:
+            _DB_LOCAL.entry = None
     path = db_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    conn = sqlite3.connect(path, check_same_thread=False)
+    # Each thread owns this connection.  ``check_same_thread=False`` is only
+    # needed so the shutdown path can close every registered connection from
+    # the main thread; no connection/cursor is shared for normal operations.
+    conn = sqlite3.connect(path, timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 5000")
     conn.execute("PRAGMA foreign_keys = ON")
-    _DB = conn
-    _init_schema(conn)
+    try:
+        with _SCHEMA_LOCK:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            _init_schema(conn)
+    except Exception:
+        try:
+            conn.rollback()
+        finally:
+            conn.close()
+        raise
+    with _DB_CONNECTIONS_LOCK:
+        # ``close_db`` may have advanced the generation while this connection
+        # was initializing.  Do not leave that stale connection unregistered.
+        if generation != _DB_GENERATION:
+            conn.close()
+            return get_db()
+        _DB_LOCAL.entry = (generation, conn)
+        _DB_CONNECTIONS[id(conn)] = conn
     return conn
 
 
 def close_db() -> None:
-    global _DB
-    if _DB is not None:
-        _DB.close()
-        _DB = None
+    global _DB_GENERATION
+    with _DB_CONNECTIONS_LOCK:
+        connections = list(_DB_CONNECTIONS.values())
+        _DB_CONNECTIONS.clear()
+        _DB_GENERATION += 1
+    _DB_LOCAL.entry = None
+    for conn in connections:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            logger.warning("closing SQLite connection failed", exc_info=True)
+
+
+def close_thread_db() -> None:
+    """Close and unregister the connection owned by the current thread."""
+    entry = getattr(_DB_LOCAL, "entry", None)
+    _DB_LOCAL.entry = None
+    if entry is None:
+        return
+    conn = entry[1]
+    with _DB_CONNECTIONS_LOCK:
+        _DB_CONNECTIONS.pop(id(conn), None)
+    try:
+        conn.close()
+    except sqlite3.Error:
+        logger.warning("closing thread-local SQLite connection failed", exc_info=True)
+
+
+@contextmanager
+def _write_transaction(conn: sqlite3.Connection, *, immediate: bool = False) -> Iterator[None]:
+    """Serialize a write and always restore the connection transaction state."""
+    with _WRITE_LOCK:
+        try:
+            if immediate:
+                conn.execute("BEGIN IMMEDIATE")
+            yield
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                logger.warning("rolling back SQLite transaction failed", exc_info=True)
+            raise
 
 
 def _init_schema(conn: sqlite3.Connection) -> None:
@@ -108,6 +194,9 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         );
 
         CREATE INDEX IF NOT EXISTS idx_usage_time ON usage_records(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_usage_model_time ON usage_records(model, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_usage_session_time ON usage_records(session_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_usage_cost ON usage_records(cost_usd DESC);
 
         CREATE TABLE IF NOT EXISTS usage_sync_state (
           id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -161,45 +250,77 @@ def _init_schema(conn: sqlite3.Connection) -> None:
 
 
 def get_account() -> dict[str, Any]:
-    row = get_db().execute(
-        "SELECT * FROM account WHERE id = 1"
-    ).fetchone()
+    row = get_db().execute("SELECT * FROM account WHERE id = 1").fetchone()
     if row is None:
         return {}
+    token = get_token()
     return {
         "name": row["name"],
         "workspace_id": row["workspace_id"],
         "resolved_workspace_id": row["resolved_workspace_id"],
-        "has_token": bool(row["token"].strip()),
+        "has_token": bool(token),
     }
 
 
 def save_token(token: str, workspace_id: str = "Default") -> None:
+    token = token.strip()
+    stored_token = protect_token(token)
+    # DPAPI is available on Windows.  The plaintext fallback is retained for
+    # Linux/macOS development so existing installations remain usable there.
+    if stored_token is None:
+        stored_token = token
+        logger.warning("secure credential storage unavailable; using legacy token storage")
     conn = get_db()
     now = _now_iso()
-    conn.execute(
-        """UPDATE account SET token = ?, workspace_id = ?, resolved_workspace_id = NULL,
-           updated_at = ? WHERE id = 1""",
-        (token.strip(), workspace_id.strip() or "Default", now),
-    )
-    conn.execute(
-        "UPDATE usage_sync_state SET deepest_page_fetched = -1 WHERE id = 1"
-    )
-    conn.commit()
+    with _write_transaction(conn):
+        conn.execute(
+            """UPDATE account SET token = ?, workspace_id = ?, resolved_workspace_id = NULL,
+               updated_at = ? WHERE id = 1""",
+            (stored_token, workspace_id.strip() or "Default", now),
+        )
+        conn.execute("UPDATE usage_sync_state SET deepest_page_fetched = -1 WHERE id = 1")
 
 
 def save_resolved_workspace(workspace_id: str) -> None:
     conn = get_db()
-    conn.execute(
-        "UPDATE account SET resolved_workspace_id = ?, updated_at = ? WHERE id = 1",
-        (workspace_id, _now_iso()),
-    )
-    conn.commit()
+    with _write_transaction(conn):
+        conn.execute(
+            "UPDATE account SET resolved_workspace_id = ?, updated_at = ? WHERE id = 1",
+            (workspace_id, _now_iso()),
+        )
 
 
 def get_token() -> str:
     row = get_db().execute("SELECT token FROM account WHERE id = 1").fetchone()
-    return row["token"] if row else ""
+    if not row:
+        return ""
+    stored = (row["token"] or "").strip()
+    if not stored:
+        return ""
+    if stored.startswith("dpapi1:"):
+        try:
+            return unprotect_token(stored)
+        except CredentialError:
+            logger.exception("decrypting stored credential failed")
+            return ""
+
+    # One-time migration for databases created before DPAPI support.  The
+    # caller still receives the old token even if migration is unavailable.
+    try:
+        protected = protect_token(stored)
+    except (CredentialError, OSError) as exc:
+        # A failed migration must not make the still-valid legacy credential
+        # unreadable.  Keep returning the plaintext value and retry later.
+        logger.warning("legacy credential protection failed: %s", redact_text(exc))
+        return stored
+    if protected:
+        try:
+            conn = get_db()
+            with _write_transaction(conn):
+                conn.execute("UPDATE account SET token = ?, updated_at = ? WHERE id = 1", (protected, _now_iso()))
+        except Exception:
+            logger.exception("migrating legacy credential failed")
+    return stored
 
 
 def get_workspace_hint() -> str:
@@ -213,14 +334,14 @@ def get_workspace_hint() -> str:
 
 def clear_account() -> None:
     conn = get_db()
-    conn.execute("DELETE FROM usage_records")
-    conn.execute("UPDATE account SET token = '', resolved_workspace_id = NULL, updated_at = ? WHERE id = 1", (_now_iso(),))
-    conn.execute(
-        "UPDATE usage_sync_state SET last_sync_status = NULL, last_sync_error = NULL,"
-        " last_inserted_count = 0, deepest_page_fetched = -1, total_records = 0,"
-        " oldest_record_at = NULL, newest_record_at = NULL WHERE id = 1"
-    )
-    conn.commit()
+    with _write_transaction(conn):
+        conn.execute("DELETE FROM usage_records")
+        conn.execute("UPDATE account SET token = '', resolved_workspace_id = NULL, updated_at = ? WHERE id = 1", (_now_iso(),))
+        conn.execute(
+            "UPDATE usage_sync_state SET last_sync_status = NULL, last_sync_error = NULL,"
+            " last_inserted_count = 0, deepest_page_fetched = -1, total_records = 0,"
+            " oldest_record_at = NULL, newest_record_at = NULL WHERE id = 1"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -251,28 +372,27 @@ def insert_usage_records(records: list[dict[str, Any]]) -> int:
     )
     inserted = 0
     try:
-        conn.execute("BEGIN")
-        for rec in records:
-            cur = conn.execute(
-                "SELECT 1 FROM usage_records WHERE usg_id = ?", (rec["usg_id"],)
-            )
-            existed = cur.fetchone() is not None
-            conn.execute(
-                stmt,
-                (
-                    rec["usg_id"], rec["created_at"], rec["model"], rec.get("provider"),
-                    rec["input_tokens"], rec["output_tokens"], rec["reasoning_tokens"],
-                    rec["cache_read_tokens"], rec["cache_write_5m_tokens"],
-                    rec["cache_write_1h_tokens"], rec["cost_raw"], rec["cost_usd"],
-                    rec.get("key_id"), rec.get("session_id"), rec.get("plan"),
-                    synced_at,
-                ),
-            )
-            if not existed:
-                inserted += 1
-        conn.commit()
+        with _write_transaction(conn, immediate=True):
+            for rec in records:
+                cur = conn.execute(
+                    "SELECT 1 FROM usage_records WHERE usg_id = ?", (rec["usg_id"],)
+                )
+                existed = cur.fetchone() is not None
+                conn.execute(
+                    stmt,
+                    (
+                        rec["usg_id"], rec["created_at"], rec["model"], rec.get("provider"),
+                        rec["input_tokens"], rec["output_tokens"], rec["reasoning_tokens"],
+                        rec["cache_read_tokens"], rec["cache_write_5m_tokens"],
+                        rec["cache_write_1h_tokens"], rec["cost_raw"], rec["cost_usd"],
+                        rec.get("key_id"), rec.get("session_id"), rec.get("plan"),
+                        synced_at,
+                    ),
+                )
+                if not existed:
+                    inserted += 1
     except Exception:
-        conn.rollback()
+        logger.exception("inserting usage records failed")
         raise
     return inserted
 
@@ -295,15 +415,15 @@ def get_sync_state() -> dict[str, Any]:
 
 def update_sync_state(status: str, error: str | None = None, inserted: int = 0) -> None:
     conn = get_db()
-    conn.execute(
-        """UPDATE usage_sync_state
-           SET last_sync_at = ?, last_sync_status = ?, last_sync_error = ?,
-               last_inserted_count = last_inserted_count + ?
-           WHERE id = 1""",
-        (_now_iso(), status, error, inserted),
-    )
-    _refresh_sync_totals(conn)
-    conn.commit()
+    with _write_transaction(conn):
+        conn.execute(
+            """UPDATE usage_sync_state
+               SET last_sync_at = ?, last_sync_status = ?, last_sync_error = ?,
+                   last_inserted_count = last_inserted_count + ?
+               WHERE id = 1""",
+            (_now_iso(), status, redact_text(error) if error else None, inserted),
+        )
+        _refresh_sync_totals(conn)
 
 
 def _refresh_sync_totals(conn: sqlite3.Connection) -> None:
@@ -327,6 +447,10 @@ _DEFAULT_SETTINGS = {
     "window_days": 60,  # 同步范围: 30/60/90/180, None=所有
     "auto_sync": True,  # 自动增量同步开关
     "privacy_mode": False,  # 隐私模式默认关闭
+    # None means "use HTTP_PROXY/HTTPS_PROXY if present".  False explicitly
+    # disables environment proxies; True uses proxy_url.
+    "proxy_enabled": None,
+    "proxy_url": "",
 }
 
 
@@ -342,18 +466,19 @@ def anonymize_session_id(session_id: str | None) -> str:
     if not session_id:
         return ""
     digest = hashlib.sha256(session_id.encode("utf-8", errors="ignore")).hexdigest().upper()
-    return digest[:4]
+    return digest[:8]
 
 def prune_old_records(window_days: int | None) -> int:
     """按同步范围裁剪过期记录, 返回删除条数. window_days=None 时不裁剪."""
     if window_days is None:
         return 0
     window_days = max(1, min(int(window_days), 3650))
-    cur = get_db().execute(
-        "DELETE FROM usage_records WHERE datetime(created_at) < datetime('now', ?)",
-        (f"-{window_days} days",),
-    )
-    get_db().commit()
+    conn = get_db()
+    with _write_transaction(conn):
+        cur = conn.execute(
+            "DELETE FROM usage_records WHERE datetime(created_at) < datetime('now', ?)",
+            (f"-{window_days} days",),
+        )
     return cur.rowcount
 
 
@@ -488,7 +613,8 @@ def get_settings() -> dict[str, Any]:
         data = json.loads(row["payload"])
         if not isinstance(data, dict):
             return dict(_DEFAULT_SETTINGS)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
+        logger.warning("settings payload is invalid: %s", redact_text(exc))
         return dict(_DEFAULT_SETTINGS)
     merged = dict(_DEFAULT_SETTINGS)
     merged.update({k: v for k, v in data.items() if k in _DEFAULT_SETTINGS})
@@ -498,12 +624,12 @@ def get_settings() -> dict[str, Any]:
 def save_settings(payload: dict[str, Any]) -> dict[str, Any]:
     current = get_settings()
     for key in _DEFAULT_SETTINGS:
-        if key in payload and payload[key] is not None:
+        if key in payload and (payload[key] is not None or key in ("window_days", "proxy_enabled")):
             if key == "sync_interval_sec":
                 try:
                     current[key] = max(30, min(int(payload[key]), 3600))
-                except (TypeError, ValueError):
-                    pass
+                except (TypeError, ValueError) as exc:
+                    logger.warning("invalid sync_interval_sec: %s", redact_text(exc))
             elif key == "window_days":
                 val = payload[key]
                 if val is None or val == "" or str(val).lower() in ("all", "所有"):
@@ -511,18 +637,25 @@ def save_settings(payload: dict[str, Any]) -> dict[str, Any]:
                 else:
                     try:
                         current[key] = max(1, min(int(val), 3650))
-                    except (TypeError, ValueError):
-                        pass
+                    except (TypeError, ValueError) as exc:
+                        logger.warning("invalid window_days: %s", redact_text(exc))
             elif key in ("auto_sync", "privacy_mode"):
                 current[key] = bool(payload[key])
+            elif key == "proxy_enabled":
+                if payload[key] is None:
+                    current[key] = None
+                else:
+                    current[key] = bool(payload[key])
+            elif key == "proxy_url":
+                current[key] = str(payload[key]).strip()[:500]
             else:
                 current[key] = payload[key]
     conn = get_db()
-    conn.execute(
-        "UPDATE settings SET payload = ?, updated_at = ? WHERE id = 1",
-        (json.dumps(current, ensure_ascii=False), _now_iso()),
-    )
-    conn.commit()
+    with _write_transaction(conn):
+        conn.execute(
+            "UPDATE settings SET payload = ?, updated_at = ? WHERE id = 1",
+            (json.dumps(current, ensure_ascii=False), _now_iso()),
+        )
     return current
 
 _PERIOD_CLAUSES = {

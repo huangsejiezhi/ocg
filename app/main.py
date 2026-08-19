@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import atexit
 import ctypes
 import os
 import sys
@@ -16,6 +17,9 @@ import webview
 
 from . import db, server
 from .auth import LoginWatcher, build_login_url
+from .logging_utils import get_logger
+
+logger = get_logger(__name__)
 
 APP_TITLE = "ocgmonitor - OpenCode Go Usage Panel"
 WINDOW_SIZE = (1280, 840)
@@ -23,6 +27,7 @@ WINDOW_MIN_SIZE = (1000, 680)
 
 _quitting = False  # 托盘"退出"标志: 为 True 时关闭窗口=真正退出
 _tray_ready = False  # 托盘是否成功启动 (失败时关闭窗口=直接退出, 避免无法关闭)
+_INSTANCE_LOCK_HANDLE = None
 
 
 def _enable_taskbar_minimize(win) -> None:
@@ -40,10 +45,11 @@ def _enable_taskbar_minimize(win) -> None:
         style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_STYLE)
         if style and not (style & WS_MINIMIZEBOX):
             ctypes.windll.user32.SetWindowLongW(hwnd, GWL_STYLE, style | WS_MINIMIZEBOX)
-    except Exception:  # noqa: BLE001, S110
-        pass
+    except Exception:
+        logger.warning("taskbar minimize style setup failed", exc_info=True)
 
 _MAIN_LOG = os.path.join(tempfile.gettempdir(), "ocgmonitor_main.log")
+_INSTANCE_LOCK_FILE = os.path.join(tempfile.gettempdir(), "ocgmonitor.instance.lock")
 
 
 def _mlog(msg: str) -> None:
@@ -52,7 +58,53 @@ def _mlog(msg: str) -> None:
         with open(_MAIN_LOG, "a", encoding="utf-8") as fh:
             fh.write(msg + "\n")
     except OSError:
-        pass
+        logger.warning("main log write failed")
+
+
+def _acquire_single_instance() -> bool:
+    """Acquire a process-local file lock; safe no-op fallback on unsupported OS."""
+    global _INSTANCE_LOCK_HANDLE
+    if _INSTANCE_LOCK_HANDLE is not None:
+        return False
+    handle = None
+    try:
+        handle = open(_INSTANCE_LOCK_FILE, "a+", encoding="utf-8")  # noqa: SIM115 - handle must stay open while locked
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            handle.write("0")
+            handle.flush()
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _INSTANCE_LOCK_HANDLE = handle
+        return True
+    except OSError:
+        if handle is not None:
+            try:
+                handle.close()
+            except Exception:
+                logger.exception("single-instance lock cleanup failed")
+        return False
+
+
+def _release_single_instance() -> None:
+    global _INSTANCE_LOCK_HANDLE
+    handle = _INSTANCE_LOCK_HANDLE
+    _INSTANCE_LOCK_HANDLE = None
+    if handle is None:
+        return
+    try:
+        if os.name != "nt":
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
+    except OSError:
+        logger.warning("single-instance lock release failed", exc_info=True)
 
 
 def _asset_path(rel: str) -> str:
@@ -92,8 +144,8 @@ class TrayIcon:
             threading.Thread(target=self._icon.run, daemon=True).start()
             _tray_ready = True
             return True
-        except Exception:  # noqa: BLE001
-            print("[tray] tray start failed", flush=True)
+        except Exception:
+            logger.exception("tray start failed")
             _tray_ready = False
             return False
 
@@ -101,8 +153,8 @@ class TrayIcon:
         if self._icon:
             try:
                 self._icon.stop()
-            except Exception:  # noqa: BLE001, S110
-                pass
+            except Exception:
+                logger.warning("tray stop failed", exc_info=True)
 
     def _show(self, icon=None, item=None) -> None:
         if self._win_getter:
@@ -117,8 +169,8 @@ class TrayIcon:
         if icon:
             try:
                 icon.stop()
-            except Exception:  # noqa: BLE001, S110
-                pass
+            except Exception:
+                logger.warning("tray quit failed", exc_info=True)
         _destroy_all_windows()
 
 
@@ -163,7 +215,8 @@ class WindowApi:
             else:
                 self._win.maximize()
             return True
-        except Exception:  # noqa: BLE001
+        except Exception:
+            logger.warning("window maximize toggle failed", exc_info=True)
             return False
 
     def start_drag(self) -> bool:
@@ -183,7 +236,8 @@ class WindowApi:
 
         try:
             hwnd_value = int(self._win.native.Handle.ToInt64())
-        except Exception:  # noqa: BLE001 窗口可能正在关闭/句柄已销毁
+        except Exception:
+            logger.warning("reading native window handle failed", exc_info=True)
             return False
         if not hwnd_value:
             return False
@@ -201,8 +255,9 @@ class WindowApi:
                 wintypes.LPARAM,
             ]
             user32.PostMessageW.restype = wintypes.BOOL
-        except Exception:  # noqa: BLE001
+        except Exception:
             _mlog("window drag scheduling failed")
+            logger.exception("window drag API setup failed")
             return False
 
         wm_nclbuttondown = 0x00A1
@@ -211,22 +266,25 @@ class WindowApi:
         def _begin_drag() -> None:
             try:
                 user32.ReleaseCapture()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 _mlog("window drag message failed")
+                logger.warning("window drag release failed", exc_info=True)
                 return
             try:
                 if not user32.PostMessageW(hwnd_value, wm_nclbuttondown, htcaption, 0):
                     _mlog("window drag message failed")
-            except Exception:  # noqa: BLE001
+            except Exception:
                 _mlog("window drag message failed")
+                logger.warning("window drag message failed", exc_info=True)
 
         try:
             from System import Action
 
             self._win.native.BeginInvoke(Action(_begin_drag))
             return True
-        except Exception:  # noqa: BLE001
+        except Exception:
             _mlog("window drag scheduling failed")
+            logger.exception("window drag scheduling failed")
             return False
 
     def close(self) -> bool:
@@ -252,15 +310,21 @@ def _destroy_all_windows() -> None:
     for w in list(webview.windows):
         try:
             w.destroy()
-        except Exception:  # noqa: BLE001, S110
-            pass
+        except Exception:
+            logger.warning("window destroy failed", exc_info=True)
 
 
 def main() -> None:
+    if not _acquire_single_instance():
+        logger.warning("another ocgmonitor instance is already running")
+        return
+    # Keep cleanup reliable even when WebView startup raises.  The explicit
+    # call at the normal return path below avoids waiting for interpreter exit.
+    atexit.register(shutdown)
     db.get_db()  # 初始化数据库
 
-    host, port = server.start_server()
-    dashboard_url = f"http://{host}:{port}/"
+    host, port, server_token = server.start_server()
+    dashboard_url = f"http://{host}:{port}/?token={server_token}"
     watcher: dict[str, object] = {"ref": None}
     api = WindowApi()
 
@@ -300,17 +364,20 @@ def main() -> None:
         try:
             db.save_token(auth_cookie, workspace_hint)
             _mlog("  credentials saved")
-        except Exception:  # noqa: BLE001
+        except Exception:
+            logger.exception("saving login credentials failed")
             _mlog("  save_token failed")
         try:
             login_win().hide()
             _mlog("  login window hidden")
-        except Exception:  # noqa: BLE001
+        except Exception:
+            logger.warning("hiding login window failed", exc_info=True)
             _mlog("  hide failed")
         try:
             main_win.load_url(dashboard_url)
             _mlog("  dashboard load_url called")
-        except Exception:  # noqa: BLE001
+        except Exception:
+            logger.warning("loading dashboard failed", exc_info=True)
             _mlog("  load_url failed")
         server.sync_all_async("full")
 
@@ -331,7 +398,8 @@ def main() -> None:
 
         try:
             lw.events.shown += on_shown
-        except Exception:  # noqa: BLE001
+        except Exception:
+            logger.warning("registering login shown event failed", exc_info=True)
             _mlog("  shown event register failed")
         # 兜底: shown 事件在打包环境可能不触发, 3s 后无条件启动监听
         threading.Timer(3.0, w.start).start()
@@ -345,8 +413,8 @@ def main() -> None:
         try:
             lw.show()
             lw.load_url(build_login_url())
-        except Exception:  # noqa: BLE001 窗口可能被用户手动关闭, 重建
-            print("[main] login window reopen", flush=True)
+        except Exception:
+            logger.warning("login window reopen", exc_info=True)
             _recreate_login_window()
             return
         _start_watcher(lw)
@@ -358,8 +426,8 @@ def main() -> None:
             w.stop()
         try:
             login_win().destroy()
-        except Exception:  # noqa: BLE001, S110
-            pass
+        except Exception:
+            logger.warning("old login window destroy failed", exc_info=True)
         new_win = webview.create_window(
             "ocgmonitor - OpenCode Go Login",
             build_login_url(),
@@ -395,8 +463,8 @@ def main() -> None:
         """最大化状态推送到前端 (标题栏按钮图标/文案同步)."""
         try:
             main_win.evaluate_js(f"window.__setMaximized && window.__setMaximized({str(v).lower()})")
-        except Exception:  # noqa: BLE001, S110
-            pass
+        except Exception:
+            logger.warning("maximized state update failed", exc_info=True)
 
     main_win.events.closed += on_window_closed
     main_win.events.shown += on_shown
@@ -414,11 +482,13 @@ def main() -> None:
 
     if not _quitting:
         tray.stop()
+    shutdown()
 
 
 def shutdown() -> None:
     server.stop_server()
     db.close_db()
+    _release_single_instance()
 
 
 if __name__ == "__main__":
